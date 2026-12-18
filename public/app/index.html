@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
 <title>Cedar</title>
 <meta name="robots" content="noindex, nofollow" />
+<script>try { if (localStorage.getItem("pinHash")) document.documentElement.classList.add("locked"); } catch (e) {}</script>
 <link rel="manifest" href="/manifest.json" />
 <meta name="theme-color" content="#0f1115" />
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css" />
@@ -51,6 +52,15 @@
   .mclear { background:none; border:0; color:var(--err); cursor:pointer; font-size:13px; align-self:flex-start; padding:0; }
   .toast { position:fixed; bottom:90px; left:50%; transform:translateX(-50%); background:var(--panel2); border:1px solid var(--line); color:var(--text); padding:8px 14px; border-radius:10px; font-size:13px; z-index:40; max-width:90vw; }
   .toast[hidden] { display:none; }
+  html.locked aside, html.locked main, html.locked #shade, html.locked .modal, html.locked .toast { visibility:hidden !important; }
+  .lockscreen { display:none; position:fixed; inset:0; z-index:100; background:var(--bg); align-items:center; justify-content:center; padding:16px; }
+  html.locked .lockscreen { display:flex; }
+  .lockbox { width:100%; max-width:300px; text-align:center; display:flex; flex-direction:column; gap:12px; }
+  .lockbox h2 { margin:0; font-size:22px; }
+  .lockbox input { background:var(--panel); border:1px solid var(--line); color:var(--text); border-radius:10px; padding:12px; font-size:20px; text-align:center; letter-spacing:6px; }
+  .lockbox button { background:var(--accent); color:#fff; border:0; border-radius:10px; padding:11px; font-weight:600; cursor:pointer; font-size:15px; }
+  .lockbox .err { color:var(--err); font-size:13px; min-height:16px; }
+  .lockbox .forgot { background:none; color:var(--muted); font-weight:400; font-size:12px; padding:0; }
 
   /* Main */
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
@@ -128,6 +138,7 @@
 <aside>
   <div class="top"><button class="newbtn" id="new">+ New chat</button></div>
   <div id="list"></div>
+  <button class="syncbar" id="lockbtn" title="Protect this device with a PIN">🔒 Set PIN lock</button>
   <button class="syncbar" id="kbbtn" title="Your study files: the AI answers from them">📚 Knowledge</button>
   <button class="syncbar" id="membtn" title="What the AI remembers about you">🧠 Memory</button>
   <button class="syncbar" id="syncbtn" title="Sync chats across your devices">☁️ Sync: off</button>
@@ -155,6 +166,15 @@
   </div>
 </div>
 <div id="toast" class="toast" hidden></div>
+<div class="lockscreen" id="lockscreen">
+  <form class="lockbox" id="lockform">
+    <h2>🔒 Cedar</h2>
+    <input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN" maxlength="12" />
+    <button>Unlock</button>
+    <div class="err" id="pinerr"></div>
+    <button type="button" class="forgot" id="forgot">Forgot PIN?</button>
+  </form>
+</div>
 <main>
   <header>
     <button id="menu" aria-label="Menu">☰</button>
@@ -749,7 +769,7 @@
   }
 
   async function syncNow() {
-    if (!syncCode || syncing || controller) return;
+    if (!syncCode || syncing || controller || isLocked()) return;
     syncing = true;
     try {
       const h = { "x-sync-code": syncCode, "Content-Type": "application/json" };
@@ -825,8 +845,73 @@
   document.addEventListener("visibilitychange", () => { if (!document.hidden) syncNow(); });
   setInterval(() => { if (!document.hidden) syncNow(); }, 30000);
 
-  if (!current()) newChat(); else render();
-  if (syncCode) { syncStatus("☁️ Syncing..."); syncNow(); }
+  // ---------- PIN lock ----------
+  const html = document.documentElement;
+  function isLocked() { return html.classList.contains("locked"); }
+  async function hashPin(pin) {
+    let salt = load("pinSalt", "");
+    if (!salt) { salt = crypto.getRandomValues(new Uint32Array(4)).join("-"); save("pinSalt", salt); }
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(salt + ":" + pin));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  const hasPin = () => !!load("pinHash", "");
+  function updateLockBtn() { $("lockbtn").textContent = hasPin() ? "🔒 Lock now" : "🔒 Set PIN lock"; }
+  let started = false;
+  function start() {
+    if (started) { render(); return; }
+    started = true;
+    if (!current()) newChat(); else render();
+    if (syncCode) { syncStatus("☁️ Syncing..."); syncNow(); }
+  }
+  function lockNow() {
+    if (!hasPin()) return;
+    html.classList.add("locked");
+    wrap.innerHTML = ""; list.innerHTML = ""; // nothing left on screen behind the lock
+    $("memmodal").hidden = true; $("kbmodal").hidden = true;
+    $("pin").value = ""; $("pinerr").textContent = "";
+    setTimeout(() => $("pin").focus(), 50);
+  }
+  let fails = 0, waitUntil = 0;
+  $("lockform").onsubmit = async (e) => {
+    e.preventDefault();
+    if (Date.now() < waitUntil) { $("pinerr").textContent = `Too many tries. Wait ${Math.ceil((waitUntil - Date.now()) / 1000)}s.`; return; }
+    if ((await hashPin($("pin").value)) === load("pinHash", "")) {
+      fails = 0; html.classList.remove("locked"); $("pin").value = ""; lastActive = Date.now(); start(); q.focus();
+    } else {
+      fails++; $("pin").value = "";
+      if (fails >= 5) { waitUntil = Date.now() + 30000; fails = 0; $("pinerr").textContent = "Too many tries. Wait 30s."; }
+      else $("pinerr").textContent = "Wrong PIN";
+    }
+  };
+  $("forgot").onclick = () => {
+    if (!confirm("Reset the PIN? This erases ALL chats, memory, files and settings on THIS device.\n(If you use ☁️ Sync, your data comes back after you enter your sync code again.)")) return;
+    try { localStorage.clear(); } catch {}
+    location.reload();
+  };
+  $("lockbtn").onclick = async () => {
+    if (hasPin()) {
+      const a = prompt("PIN lock is ON.\n\nPress OK to lock now.\nType CHANGE to set a new PIN, or OFF to remove the lock.", "");
+      if (a === null) return;
+      const v = a.trim().toUpperCase();
+      if (v === "OFF") { if (confirm("Remove the PIN lock on this device?")) { save("pinHash", ""); updateLockBtn(); } return; }
+      if (v !== "CHANGE") return lockNow();
+    }
+    const p1 = prompt("Choose a PIN (4–12 digits or letters):");
+    if (p1 === null) return;
+    if (p1.trim().length < 4) return alert("The PIN must be at least 4 characters.");
+    const p2 = prompt("Type the PIN again:");
+    if (p2 !== p1) return alert("The PINs don't match. Try again.");
+    save("pinHash", await hashPin(p1.trim())); updateLockBtn();
+    toast("🔒 PIN set. The site will ask for it every time it opens.");
+  };
+  // lock after 10 minutes without use
+  let lastActive = Date.now();
+  for (const ev of ["keydown", "pointerdown", "touchstart", "wheel"]) document.addEventListener(ev, () => (lastActive = Date.now()), { passive: true });
+  setInterval(() => { if (hasPin() && !isLocked() && !controller && Date.now() - lastActive > 10 * 60 * 1000) lockNow(); }, 15000);
+
+  updateLockBtn();
+  if (hasPin()) { html.classList.add("locked"); setTimeout(() => $("pin").focus(), 50); }
+  else start();
   q.focus();
 </script>
 </body>
