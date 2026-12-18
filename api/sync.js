@@ -47,12 +47,23 @@ export default async function handler(req, res) {
 
   const code = String(req.headers["x-sync-code"] || "");
   if (code.length < 6) return res.status(400).json({ error: "Sync code must be at least 6 characters." });
-  const key = "chats:" + (await sha256("cedar-sync:" + code));
+  const hash = await sha256("cedar-sync:" + code);
+  const isKb = req.headers["x-sync-part"] === "kb"; // knowledge files are stored separately (bigger)
+  const key = (isKb ? "kb:" : "chats:") + hash;
 
   try {
     if (req.method === "GET") {
       const raw = await redis(["GET", key]);
       return res.status(200).json({ data: raw ? JSON.parse(raw) : null });
+    }
+
+    if (req.method === "PUT" && isKb) {
+      const data = req.body?.data;
+      if (!data || !Array.isArray(data.files)) return res.status(400).json({ error: "Bad data" });
+      const raw = JSON.stringify({ files: data.files, updatedAt: Number(data.updatedAt) || Date.now() });
+      if (raw.length > 9 * 1024 * 1024) return res.status(413).json({ error: "Knowledge files too big to sync" });
+      await redis(["SET", key, raw]);
+      return res.status(200).json({ ok: true });
     }
 
     if (req.method === "PUT") {

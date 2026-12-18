@@ -128,6 +128,7 @@
 <aside>
   <div class="top"><button class="newbtn" id="new">+ New chat</button></div>
   <div id="list"></div>
+  <button class="syncbar" id="kbbtn" title="Your study files: the AI answers from them">📚 Knowledge</button>
   <button class="syncbar" id="membtn" title="What the AI remembers about you">🧠 Memory</button>
   <button class="syncbar" id="syncbtn" title="Sync chats across your devices">☁️ Sync: off</button>
 </aside>
@@ -140,6 +141,17 @@
     <div id="memlist"></div>
     <form id="memadd"><input id="memtext" placeholder="Add something to remember..." maxlength="300" /><button>Add</button></form>
     <button class="mclear" id="memclear">Clear all memory</button>
+  </div>
+</div>
+<div id="kbmodal" class="modal" hidden>
+  <div class="mbox">
+    <div class="mhead"><b>📚 Knowledge files</b><button class="icon" id="kbclose" aria-label="Close">✕</button></div>
+    <p class="mnote">Add your PDFs, Word, PowerPoint or notes once. In every chat, the AI answers from these files when they cover your question, and from its own knowledge when they don't.</p>
+    <label class="mtoggle"><input type="checkbox" id="kbon" /> Use these files in every chat</label>
+    <label class="mtoggle"><input type="checkbox" id="kbbrief" /> Just the answer (no extra explanation)</label>
+    <div id="kblist"></div>
+    <button class="newbtn" id="kbadd" type="button">+ Add files</button>
+    <input type="file" id="kbpicker" multiple hidden accept=".pdf,.docx,.pptx,.xlsx,.xls,.csv,.txt,.md,.json,.html" />
   </div>
 </div>
 <div id="toast" class="toast" hidden></div>
@@ -186,6 +198,8 @@
   let memory = load("memory", []);      // [{id, text, updatedAt}] facts the AI remembers
   let memDeleted = load("memDeleted", {});
   let memOn = load("memOn", true);
+  let kb = load("kb", []);              // [{id, name, text}] study files the AI answers from
+  let kbOn = load("kbOn", true), kbBrief = load("kbBrief", true), kbUpdatedAt = load("kbUpdatedAt", 0);
   const persist = (changed) => {
     if (changed) changed.updatedAt = Date.now();
     save("chats", chats); save("current", currentId); save("deleted", deleted);
@@ -435,11 +449,11 @@
     });
     return pdfReady;
   }
-  async function readPdf(file) {
+  async function readPdf(file, maxPages = 60) {
     await loadPdfJs();
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
     let out = "";
-    for (let p = 1; p <= Math.min(pdf.numPages, 60); p++) {
+    for (let p = 1; p <= Math.min(pdf.numPages, maxPages); p++) {
       const page = await pdf.getPage(p);
       const t = await page.getTextContent();
       out += `\n[Page ${p}]\n` + t.items.map((x) => x.str).join(" ");
@@ -494,7 +508,12 @@
       const r = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-site-password": pw },
-        body: JSON.stringify({ mode, messages: buildPayload(c), memory: memOn ? memory.map((m) => m.text) : [] }),
+        body: JSON.stringify({
+          mode, messages: buildPayload(c),
+          memory: memOn ? memory.map((m) => m.text) : [],
+          knowledge: kbOn ? kb.map(({ name, text }) => ({ name, text })) : [],
+          brief: kbBrief,
+        }),
         signal: controller.signal,
       });
       if (r.status === 401) {
@@ -573,6 +592,64 @@
     e.preventDefault();
     if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
   });
+
+  // ---------- knowledge files ----------
+  function saveKb(changed) {
+    if (changed) kbUpdatedAt = Date.now();
+    let ok = true;
+    try { localStorage.setItem("kb", JSON.stringify(kb)); } catch { ok = false; }
+    save("kbOn", kbOn); save("kbBrief", kbBrief); save("kbUpdatedAt", kbUpdatedAt);
+    if (!ok) toast("⚠️ Files are too big to keep in this browser after closing. Turn on ☁️ Sync to keep them.");
+    updateKbBtn(); if (changed) scheduleSync();
+  }
+  function updateKbBtn() {
+    $("kbbtn").textContent = "📚 Knowledge" + (kb.length ? (kbOn ? ` (${kb.length})` : ": off") : "");
+    q.placeholder = kbOn && kb.length ? `Ask anything (answers from your ${kb.length} file${kb.length > 1 ? "s" : ""})...` : "Ask anything, or paste a screenshot...";
+  }
+  function renderKb() {
+    $("kbon").checked = kbOn; $("kbbrief").checked = kbBrief;
+    const list = $("kblist"); list.innerHTML = "";
+    if (!kb.length) { list.innerHTML = '<div class="mempty">No files yet. Tap "+ Add files".</div>'; return; }
+    for (const f of kb) {
+      const row = document.createElement("div"); row.className = "mitem";
+      const sp = document.createElement("span"); sp.textContent = `📄 ${f.name} · ${Math.max(1, Math.round(f.text.length / 1000))}k characters`; row.appendChild(sp);
+      const x = document.createElement("b"); x.textContent = "✕"; x.title = "Remove this file";
+      x.onclick = () => { if (!confirm("Remove " + f.name + "?")) return; kb = kb.filter((y) => y.id !== f.id); saveKb(true); renderKb(); };
+      row.appendChild(x); list.appendChild(row);
+    }
+  }
+  async function readAnyText(file) {
+    const e = ext(file.name || "");
+    if (e === "pdf") return readPdf(file, 500);
+    if (e === "docx") return readDocx(file);
+    if (["xlsx", "xls", "xlsm", "ods"].includes(e)) return readSheet(file);
+    if (e === "pptx") return readPptx(file);
+    const t = await file.text();
+    if (t.slice(0, 2000).includes("\u0000")) throw new Error("this file type can't be read");
+    return t;
+  }
+  $("kbbtn").onclick = () => { renderKb(); $("kbmodal").hidden = false; document.body.classList.remove("open"); };
+  $("kbclose").onclick = () => ($("kbmodal").hidden = true);
+  $("kbmodal").onclick = (e) => { if (e.target.id === "kbmodal") $("kbmodal").hidden = true; };
+  $("kbon").onchange = (e) => { kbOn = e.target.checked; saveKb(); };
+  $("kbbrief").onchange = (e) => { kbBrief = e.target.checked; saveKb(); };
+  $("kbadd").onclick = () => $("kbpicker").click();
+  $("kbpicker").onchange = async (e) => {
+    const files = [...e.target.files]; e.target.value = "";
+    for (const file of files) {
+      $("kbadd").textContent = "Reading " + file.name + "...";
+      try {
+        const text = (await readAnyText(file)).trim();
+        if (text.replace(/\[(Page|Slide) \d+\]/g, "").trim().length < 50) { alert(file.name + ": no text found. If it's a scanned PDF, it can't be read as text."); continue; }
+        kb = kb.filter((f) => f.name !== file.name);
+        kb.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: file.name, text: text.slice(0, 1500000) });
+      } catch (err) { alert("Could not read " + file.name + (err?.message ? ": " + err.message : "")); }
+    }
+    $("kbadd").textContent = "+ Add files";
+    saveKb(true); renderKb();
+    if (files.length) toast("📚 Saved. The AI will answer from your files in every chat.");
+  };
+  updateKbBtn();
 
   // ---------- long-term memory ----------
   function saveMemory() { save("memory", memory); save("memDeleted", memDeleted); save("memOn", memOn); updateMemBtn(); scheduleSync(); }
@@ -700,6 +777,19 @@
       const w = await fetch("/api/sync", { method: "PUT", headers: h, body: JSON.stringify({ data: toSend }) });
       const wd = await w.json().catch(() => ({}));
       if (!w.ok) throw new Error(wd.error || "Sync failed");
+      // knowledge files: newest list wins
+      const hk = { ...h, "x-sync-part": "kb" };
+      const kr = await fetch("/api/sync", { headers: hk });
+      const kd = await kr.json().catch(() => ({}));
+      if (kr.ok) {
+        const rk = kd.data;
+        if (rk && (rk.updatedAt || 0) > kbUpdatedAt) {
+          kb = rk.files || []; kbUpdatedAt = rk.updatedAt; saveKb(); if (!$("kbmodal").hidden) renderKb();
+        } else if (kbUpdatedAt && (!rk || kbUpdatedAt > (rk.updatedAt || 0))) {
+          const kw = await fetch("/api/sync", { method: "PUT", headers: hk, body: JSON.stringify({ data: { files: kb, updatedAt: kbUpdatedAt } }) });
+          if (!kw.ok) toast("⚠️ Knowledge files didn't sync: " + ((await kw.json().catch(() => ({}))).error || "too big"));
+        }
+      }
       lastSync = Date.now();
       syncStatus("☁️ Synced ✓ " + new Date().toTimeString().slice(0, 5), "on");
     } catch (e) {
