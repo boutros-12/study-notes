@@ -32,6 +32,25 @@
   .syncbar:hover { color:var(--text); }
   .syncbar.on { color:#7ee2a8; }
   .syncbar.bad { color:var(--err); }
+  .syncbar + .syncbar { margin-top:0; }
+  .modal { position:fixed; inset:0; background:#000a; z-index:30; display:flex; align-items:center; justify-content:center; padding:16px; }
+  .modal[hidden] { display:none; }
+  .mbox { background:var(--side); border:1px solid var(--line); border-radius:14px; width:100%; max-width:520px; max-height:85dvh; display:flex; flex-direction:column; padding:16px; gap:10px; }
+  .mhead { display:flex; justify-content:space-between; align-items:center; font-size:16px; }
+  .mnote { margin:0; color:var(--muted); font-size:13px; }
+  .mtoggle { font-size:14px; display:flex; gap:8px; align-items:center; }
+  #memlist { overflow-y:auto; display:flex; flex-direction:column; gap:6px; min-height:40px; }
+  .mitem { display:flex; gap:8px; align-items:flex-start; background:var(--panel); border-radius:8px; padding:8px 10px; font-size:14px; }
+  .mitem span { flex:1; }
+  .mitem b { cursor:pointer; opacity:.6; font-weight:400; }
+  .mitem b:hover { opacity:1; }
+  .mempty { color:var(--muted); font-size:13px; text-align:center; padding:10px; }
+  #memadd { display:flex; gap:6px; padding:0; border:0; background:none; }
+  #memadd input { flex:1; background:var(--panel); border:1px solid var(--line); color:var(--text); border-radius:8px; padding:8px 10px; font:inherit; }
+  #memadd button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:0 14px; cursor:pointer; }
+  .mclear { background:none; border:0; color:var(--err); cursor:pointer; font-size:13px; align-self:flex-start; padding:0; }
+  .toast { position:fixed; bottom:90px; left:50%; transform:translateX(-50%); background:var(--panel2); border:1px solid var(--line); color:var(--text); padding:8px 14px; border-radius:10px; font-size:13px; z-index:40; max-width:90vw; }
+  .toast[hidden] { display:none; }
 
   /* Main */
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
@@ -109,9 +128,21 @@
 <aside>
   <div class="top"><button class="newbtn" id="new">+ New chat</button></div>
   <div id="list"></div>
+  <button class="syncbar" id="membtn" title="What the AI remembers about you">🧠 Memory</button>
   <button class="syncbar" id="syncbtn" title="Sync chats across your devices">☁️ Sync: off</button>
 </aside>
 <div id="shade"></div>
+<div id="memmodal" class="modal" hidden>
+  <div class="mbox">
+    <div class="mhead"><b>🧠 Memory</b><button class="icon" id="memclose" aria-label="Close">✕</button></div>
+    <p class="mnote">The AI learns lasting facts about you from your chats and uses them in every new chat. Delete anything you don't want it to keep.</p>
+    <label class="mtoggle"><input type="checkbox" id="memon" /> Memory on</label>
+    <div id="memlist"></div>
+    <form id="memadd"><input id="memtext" placeholder="Add something to remember..." maxlength="300" /><button>Add</button></form>
+    <button class="mclear" id="memclear">Clear all memory</button>
+  </div>
+</div>
+<div id="toast" class="toast" hidden></div>
 <main>
   <header>
     <button id="menu" aria-label="Menu">☰</button>
@@ -152,6 +183,9 @@
 
   const current = () => chats.find((c) => c.id === currentId);
   let deleted = load("deleted", {});   // chat id -> time deleted (so deletes sync too)
+  let memory = load("memory", []);      // [{id, text, updatedAt}] facts the AI remembers
+  let memDeleted = load("memDeleted", {});
+  let memOn = load("memOn", true);
   const persist = (changed) => {
     if (changed) changed.updatedAt = Date.now();
     save("chats", chats); save("current", currentId); save("deleted", deleted);
@@ -460,7 +494,7 @@
       const r = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-site-password": pw },
-        body: JSON.stringify({ mode, messages: buildPayload(c) }),
+        body: JSON.stringify({ mode, messages: buildPayload(c), memory: memOn ? memory.map((m) => m.text) : [] }),
         signal: controller.signal,
       });
       if (r.status === 401) {
@@ -495,6 +529,7 @@
     c.messages.push({ role: "assistant", content: reply, model });
     persist(c);
     addActions(box, reply, true, model);
+    learn(c);
     done();
   }
 
@@ -539,6 +574,76 @@
     if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
   });
 
+  // ---------- long-term memory ----------
+  function saveMemory() { save("memory", memory); save("memDeleted", memDeleted); save("memOn", memOn); updateMemBtn(); scheduleSync(); }
+  function updateMemBtn() { $("membtn").textContent = "🧠 Memory" + (memOn ? (memory.length ? ` (${memory.length})` : "") : ": off"); }
+  function toast(text) {
+    const t = $("toast"); t.textContent = text; t.hidden = false;
+    clearTimeout(toast.timer); toast.timer = setTimeout(() => (t.hidden = true), 3500);
+  }
+
+  async function learn(c) {
+    if (!memOn) return;
+    const last = c.messages.slice(-2).map((m) => ({
+      role: m.role,
+      content: m.role === "user" ? (m.shown || m.content) + (m.files?.length ? `\n[attached: ${m.files.join(", ")}]` : "") : m.content,
+    }));
+    try {
+      const r = await fetch("/api/memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-site-password": pw },
+        body: JSON.stringify({ last, memory: memory.map(({ id, text }) => ({ id, text })) }),
+      });
+      if (!r.ok) return;
+      const d = await r.json();
+      const now = Date.now();
+      let changed = false;
+      for (const id of d.remove || []) {
+        if (memory.some((m) => m.id === id)) { memory = memory.filter((m) => m.id !== id); memDeleted[id] = now; changed = true; }
+      }
+      const added = [];
+      for (const text of d.add || []) {
+        if (memory.some((m) => m.text.toLowerCase() === text.toLowerCase())) continue;
+        memory.push({ id: now.toString(36) + Math.random().toString(36).slice(2, 6), text, updatedAt: now });
+        added.push(text); changed = true;
+      }
+      if (changed) {
+        saveMemory(); renderMem();
+        toast(added.length ? "🧠 Remembered: " + added[0] + (added.length > 1 ? ` (+${added.length - 1})` : "") : "🧠 Memory updated");
+      }
+    } catch {}
+  }
+
+  function renderMem() {
+    $("memon").checked = memOn;
+    const list = $("memlist"); list.innerHTML = "";
+    if (!memory.length) { list.innerHTML = '<div class="mempty">Nothing yet. Chat normally, or say "remember that..."</div>'; return; }
+    for (const m of [...memory].reverse()) {
+      const row = document.createElement("div"); row.className = "mitem";
+      const sp = document.createElement("span"); sp.textContent = m.text; row.appendChild(sp);
+      const x = document.createElement("b"); x.textContent = "✕"; x.title = "Forget this";
+      x.onclick = () => { memory = memory.filter((y) => y.id !== m.id); memDeleted[m.id] = Date.now(); saveMemory(); renderMem(); };
+      row.appendChild(x); list.appendChild(row);
+    }
+  }
+
+  $("membtn").onclick = () => { renderMem(); $("memmodal").hidden = false; document.body.classList.remove("open"); };
+  $("memclose").onclick = () => ($("memmodal").hidden = true);
+  $("memmodal").onclick = (e) => { if (e.target.id === "memmodal") $("memmodal").hidden = true; };
+  $("memon").onchange = (e) => { memOn = e.target.checked; saveMemory(); };
+  $("memadd").onsubmit = (e) => {
+    e.preventDefault();
+    const text = $("memtext").value.trim(); if (!text) return;
+    memory.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), text, updatedAt: Date.now() });
+    $("memtext").value = ""; saveMemory(); renderMem();
+  };
+  $("memclear").onclick = () => {
+    if (!memory.length || !confirm("Forget everything the AI remembers about you?")) return;
+    const now = Date.now(); for (const m of memory) memDeleted[m.id] = now;
+    memory = []; saveMemory(); renderMem();
+  };
+  updateMemBtn();
+
   // ---------- sync across devices ----------
   let syncCode = load("syncCode", "");
   let syncTimer = null, syncing = false, lastSync = 0;
@@ -577,8 +682,13 @@
       const remote = d.data || { chats: [], deleted: {} };
       const before = JSON.stringify(chats);
       const m = merge(chats, remote.chats || [], deleted, remote.deleted);
+      const mm = merge(memory, remote.memory || [], memDeleted, remote.memDeleted);
       if (controller) return; // a reply started meanwhile; try again later
       chats = m.chats; deleted = m.deleted;
+      const memBefore = JSON.stringify(memory);
+      memory = mm.chats.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0)); memDeleted = mm.deleted;
+      save("memory", memory); save("memDeleted", memDeleted);
+      if (JSON.stringify(memory) !== memBefore) { updateMemBtn(); if (!$("memmodal").hidden) renderMem(); }
       if (!current()) {
         const empty = { id: Date.now().toString(36), title: "New chat", messages: [] };
         chats.unshift(empty); currentId = empty.id;
@@ -586,7 +696,7 @@
       save("chats", chats); save("deleted", deleted); save("current", currentId);
       if (JSON.stringify(chats) !== before) render();
       // upload the merged result (skip empty "New chat" placeholders)
-      const toSend = { chats: chats.filter((c) => c.messages.length), deleted };
+      const toSend = { chats: chats.filter((c) => c.messages.length), deleted, memory, memDeleted };
       const w = await fetch("/api/sync", { method: "PUT", headers: h, body: JSON.stringify({ data: toSend }) });
       const wd = await w.json().catch(() => ({}));
       if (!w.ok) throw new Error(wd.error || "Sync failed");

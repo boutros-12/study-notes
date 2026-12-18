@@ -124,7 +124,13 @@ export default async function handler(req, res) {
   list.push(now);
   hits.set(ip, list);
 
-  const { messages, mode: modeName } = req.body || {};
+  const { messages, mode: modeName, memory } = req.body || {};
+  // Long-term memory: facts about the user saved from earlier chats
+  const memLines = (Array.isArray(memory) ? memory : []).slice(0, 100)
+    .map((t) => String(t).replace(/\s+/g, " ").trim().slice(0, 300)).filter(Boolean);
+  const memBlock = memLines.length
+    ? "\n\nWhat you remember about the user from earlier chats (use it when relevant, don't list it back unless asked):\n" + memLines.map((t) => "- " + t).join("\n")
+    : "";
   if (!Array.isArray(messages) || !messages.length) return res.status(400).json({ error: "Bad request" });
 
   // Pictures: data URLs only, max 3 in the whole request (newest kept)
@@ -153,7 +159,7 @@ export default async function handler(req, res) {
   let r, step, lastError = "AI error";
   try {
     for (step of chain) {
-      const system = `${SYSTEM_PROMPT}\n\nToday's date is ${today}.` +
+      const system = `${SYSTEM_PROMPT}\n\nToday's date is ${today}.` + memBlock +
         (step.search ? "\nYou can search the web. Use it for anything recent or factual you are unsure about, and mention the sources (site names or links) at the end." : "") +
         (step.noWeb ? "\nWeb search is unavailable right now. Answer from your own knowledge and say that live info may be out of date." : "") +
         (step.vision ? "\nThe user attached picture(s). Look at them carefully: read any text, code, diagrams, tables or questions in them, and answer based on what you see." : "");

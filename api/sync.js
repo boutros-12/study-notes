@@ -58,7 +58,7 @@ export default async function handler(req, res) {
     if (req.method === "PUT") {
       const data = req.body?.data;
       if (!data || !Array.isArray(data.chats)) return res.status(400).json({ error: "Bad data" });
-      const raw = JSON.stringify({ chats: data.chats, deleted: data.deleted || {} });
+      const raw = JSON.stringify({ chats: data.chats, deleted: data.deleted || {}, memory: Array.isArray(data.memory) ? data.memory : [], memDeleted: data.memDeleted || {} });
       if (raw.length > MAX_BYTES) return res.status(413).json({ error: "Too much chat history to sync. Delete some old chats." });
       await redis(["SET", key, raw]);
       return res.status(200).json({ ok: true });
